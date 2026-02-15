@@ -43,12 +43,20 @@ class UpdateWeight(abc.ABC):
     ) -> None:
         pass
 
+
+    # 传输更新后的参数
+    # 注：对于上亿参数的模型，一项一项地传输 state_dict 会导致巨大的通信开销，这里使用固定大小的桶批量发送
     def update_weights(self) -> None:
+        
         self.weight_version += 1
         bucket = []
         bucket_size = 0
+
+        # 遍历 state_dict 中的参数
         for name, param in self.model.state_dict().items():
             param_size = param.numel() * param.element_size()
+
+            # 如果 bucket_size 超过阈值，则将整个 bucket 批量发送一次
             if bucket and bucket_size + param_size >= self.args.update_weight_buffer_size:
                 self.wait_and_update_bucket_weights(bucket)
                 del bucket
@@ -56,12 +64,16 @@ class UpdateWeight(abc.ABC):
                 bucket_size = 0
 
             param = param.cuda()
+
+            # 如果 param 是 DTensor(分布式张量，被切分在多张卡上)，则需要通过redistribute(Replicate)方法将其聚合起来
             if isinstance(param, DTensor):
                 # async version of param.full_tensor
                 param = param.redistribute(
                     placements=[Replicate()] * param.device_mesh.ndim,
                     async_op=True,
                 ).to_local()
+
+            # 将参数添加到 bucket 中
             bucket.append((name, param))
             bucket_size += param_size
 
@@ -73,6 +85,8 @@ class UpdateWeight(abc.ABC):
 
     def wait_and_update_bucket_weights(self, bucket):
         bucket = [(name, param.wait()) if hasattr(param, "wait") else (name, param) for name, param in bucket]
+        
+        # update_bucket_weights: 把桶中的权重更新到 Rollout Worker 那边去
         self.update_bucket_weights(bucket, weight_version=self.weight_version)
 
     @abc.abstractmethod
@@ -102,9 +116,13 @@ class UpdateWeightFromTensor(UpdateWeight):
 
         # Here we assume the gpu id of rollout engines and train actors are the same.
         for i, engine in enumerate(self.rollout_engines):
+
+            # 对于每个 Rollout Worker，计算出它用的几张卡的rank
             start_rank = i * self.args.rollout_num_gpus_per_engine
             end_rank = (i + 1) * self.args.rollout_num_gpus_per_engine
             group_ranks = list(range(start_rank, end_rank))
+
+            
             new_group = dist.new_group(
                 ranks=group_ranks,
                 backend="gloo",
@@ -118,8 +136,12 @@ class UpdateWeightFromTensor(UpdateWeight):
 
     def update_bucket_weights(self, named_tensors, weight_version=None) -> None:
         monkey_patch_torch_reductions()
+
+
         # Use flattened bucket approach similar to Megatron
         logger.info("Using flattened tensor bucket")
+
+
         # Group tensors by dtype (same as Megatron)
         named_tensors_by_dtypes = {}
         for name, tensor in named_tensors:
@@ -127,6 +149,7 @@ class UpdateWeightFromTensor(UpdateWeight):
             if dtype not in named_tensors_by_dtypes:
                 named_tensors_by_dtypes[dtype] = []
             named_tensors_by_dtypes[dtype].append((name, tensor))
+
 
         # Create flattened bucket for each dtype group
         serialized_tensors = []
@@ -138,6 +161,8 @@ class UpdateWeightFromTensor(UpdateWeight):
                 "metadata": metadata,
             }
             serialized_tensors.append(MultiprocessingSerializer.serialize(flattened_tensor_data, output_str=True))
+
+
 
         if self._ipc_gather_src == dist.get_rank():
             # On rank 0, prepare a list to hold the gathered batches from all ranks.

@@ -40,7 +40,15 @@ logger = logging.getLogger(__name__)
 
 @ray.remote
 class RolloutManager:
-    """The class to run rollout and convert rollout data to training data."""
+    """
+    The class to run rollout and convert rollout data to training data.
+    这个类负责和 rollout 有关的所有事：
+    1. 启动与管理 rollout 的基础设施——router, SGLangEngine
+        router: 负载均衡器，接受注册，并会将请求分发给多个 SGLangEngine，同时对外只暴露一个端口
+        SGLangEngine: slime 自己包装的一个类，内部通过 multiprocessing.Process 启动一个 sglang 的 http server
+    2. 获取 datasource(可插拔), 调用 generate 和 eval 函数(都可插拔), 然后将生成的数据转换为训练需要的格式
+    """
+
 
     def __init__(self, args, pg):
         configure_logger()
@@ -52,11 +60,17 @@ class RolloutManager:
         init_tracking(args, primary=False, router_addr=f"http://{args.sglang_router_ip}:{args.sglang_router_port}")
         init_http_client(args)
 
+
+        # 数据源，支持插拔
         data_source_cls = load_function(self.args.data_source_path)
         self.data_source = data_source_cls(args)
 
+
+        # generate函数和eval函数，同样支持插拔
         self.generate_rollout = load_function(self.args.rollout_function_path)
         self.eval_generate_rollout = load_function(self.args.eval_function_path)
+
+
         self.custom_reward_post_process_func = None
         if self.args.custom_reward_post_process_path is not None:
             self.custom_reward_post_process_func = load_function(self.args.custom_reward_post_process_path)
@@ -74,6 +88,7 @@ class RolloutManager:
             num_gpu_per_engine = min(args.rollout_num_gpus_per_engine, args.num_gpus_per_node)
             num_engines = args.rollout_num_gpus // num_gpu_per_engine
             self.all_rollout_engines = [None] * num_engines
+
         self.num_new_engines = init_rollout_engines(args, pg, self.all_rollout_engines)
         self.nodes_per_engine = max(1, args.rollout_num_gpus_per_engine // args.num_gpus_per_node)
         self.rollout_engine_lock = Lock.options(num_cpus=1, num_gpus=0).remote()
@@ -455,6 +470,7 @@ def init_rollout_engines(args, pg, all_rollout_engines):
 
     num_gpu_per_engine = min(args.rollout_num_gpus_per_engine, args.num_gpus_per_node)
     num_engines = args.rollout_num_gpus // num_gpu_per_engine
+
     assert len(all_rollout_engines) == num_engines
     if args.prefill_num_servers is not None:
         prefill_num_servers = args.prefill_num_servers * args.rollout_num_gpus_per_engine // num_gpu_per_engine
@@ -466,21 +482,26 @@ def init_rollout_engines(args, pg, all_rollout_engines):
 
     RolloutRayActor = ray.remote(SGLangEngine)
 
+
     rollout_engines = []
     for i in range(num_engines):
         if all_rollout_engines[i] is not None:
+            # 一开始，都是 None；之后只有死掉的 Engine 会被健康监控置 None，因此只需要对 None 的 Engine 进行初始化
             continue
 
+        # SGLangEngine 作为 rollout 相关的 actor，在 colocate 模式下需要和训练后端的 actor 一起使用这些卡
+        # 因此，需要设置 num_gpus < 1，以允许 ray 将多个 actor 调度到同一批卡上
         num_gpus = 0.2
         num_cpus = num_gpus
 
         # Get the base GPU ID from placement group
+        # 计算：要起的 Engine 将会使用：从 base_gpu_id 开始的 num_gpus_per_engine 张卡
         base_gpu_id = int(reordered_gpu_ids[i * num_gpu_per_engine])
 
         scheduling_strategy = PlacementGroupSchedulingStrategy(
             placement_group=pg,
-            placement_group_capture_child_tasks=True,
-            placement_group_bundle_index=reordered_bundle_indices[i * num_gpu_per_engine],
+            placement_group_capture_child_tasks=True, # 让 SGLangEngine 内部的子任务/子 actor 继承这个 placement group 的资源约束
+            placement_group_bundle_index=reordered_bundle_indices[i * num_gpu_per_engine], # placement_group_bundle_index: 将这个 actor 强制放入这些槽中
         )
 
         env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {
@@ -629,15 +650,23 @@ def _allocate_rollout_engine_addr_and_ports_normal(*, args, num_engines, rollout
 
 
 def _start_router(args):
-    """start sgl router and slime router"""
+    """
+    start sgl router and slime router
+    router：负载均衡器，将请求分发给多个SGLang engine，同时对外只暴露一个端口
+    """
     if args.sglang_router_ip is not None:
         return
 
+    # 获取本机 IP 以及一个可用的端口，作为 router 的监听地址
     args.sglang_router_ip = _wrap_ipv6(get_host_info()[1])
     if args.sglang_router_port is None:
         args.sglang_router_port = find_available_port(random.randint(3000, 4000))
 
+
+    # router 可以使用 slime 自己实现的，也可以使用 sglang-router
     if args.use_slime_router:
+
+        # slime 的 router 不支持 prefill_num_servers，即不支持 PD 分离那套
         assert args.prefill_num_servers is None, "slime router does not support prefill_num_servers."
         from slime.router.router import run_router
 
@@ -660,13 +689,14 @@ def _start_router(args):
 
         logger.info(f"Launch router with args: {router_args}")
 
+    # router 是 rollout manager 进程的一个守护进程（daemon），rollout manager 进程结束时，router 也会自动结束
     process = multiprocessing.Process(
         target=run_router,
         args=(router_args,),
     )
     process.daemon = True  # Set the process as a daemon
     process.start()
-    # Wait 3 seconds
+    # Wait 3 seconds（等待 router 启动完成）
     time.sleep(3)
     assert process.is_alive()
     logger.info(f"Router launched at {args.sglang_router_ip}:{args.sglang_router_port}")

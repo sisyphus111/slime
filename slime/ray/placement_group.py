@@ -41,11 +41,13 @@ def sort_key(x):
 def _create_placement_group(num_gpus):
     """Create a placement group with the specified number of GPUs."""
     bundles = [{"GPU": 1, "CPU": 1} for _ in range(num_gpus)]
-    pg = placement_group(bundles, strategy="PACK")
+    pg = placement_group(bundles, strategy="PACK") # PACK: 将这个placement group中的bundle尽可能放在同一台/少数几台机器上（相反："SPREAD"）
     num_bundles = len(bundles)
 
     ray.get(pg.ready())
-    # use info actor to get the GPU id
+    # use info actor to get the GPU id and node ip
+    # 解释：gpu_id是ray视角下，该actor分到的gpu在该结点上的编号，不同结点上的actor的gpu_id可能相同，
+    # 因此：用gpu_id + node ip来唯一确定一个actor
     info_actors = []
     for i in range(num_bundles):
         info_actors.append(
@@ -60,11 +62,11 @@ def _create_placement_group(num_gpus):
     for actor in info_actors:
         ray.kill(actor)
 
-    bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
+    bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)] # (index, node_ip, gpu_id)
     sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
-    pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
+    pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos] # 按照 node_ip 和 gpu_id 排序后的 index 列表
     # Map from logical index -> physical GPU ID
-    pg_reordered_gpu_ids = [gpu_ids[info[0]][1] for info in sorted_bundle_infos]
+    pg_reordered_gpu_ids = [gpu_ids[info[0]][1] for info in sorted_bundle_infos] # 按照 node_ip 和 gpu_id 排序后的 gpu_id 列表
 
     for i in range(num_bundles):
         actual_bundle_index = pg_reordered_bundle_indices[i]
@@ -106,6 +108,7 @@ def create_placement_groups(args):
     logger.info(f"Creating placement group with {num_gpus} GPUs...")
     pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids = _create_placement_group(num_gpus)
 
+    # 只创建一个 placement group，在这个placement group里，按照 bundle index 来划分 actor/rollout/critic 所需的 GPU 资源
     rollout_pg_reordered_bundle_indices = actor_pg_reordered_bundle_indices[rollout_offset:]
     rollout_pg_reordered_gpu_ids = actor_pg_reordered_gpu_ids[rollout_offset:]
     if args.use_critic:
@@ -173,7 +176,7 @@ def create_rollout_manager(args, pg):
     ).remote(args, pg)
 
     # calculate num_rollout from num_epoch
-    num_rollout_per_epoch = None
+    num_rollout_per_epoch = None # epoch：遍历整个数据集一次；rollout：每次从数据集中取一批进行生成，因此需要进行多次
     if args.num_rollout is None:
         num_rollout_per_epoch = ray.get(rollout_manager.get_num_rollout_per_epoch.remote())
         args.num_rollout = num_rollout_per_epoch * args.num_epoch

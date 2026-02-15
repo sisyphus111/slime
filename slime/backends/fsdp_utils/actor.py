@@ -44,6 +44,7 @@ class FSDPTrainRayActor(TrainRayActor):
       * For small models this is fine; for larger models consider sharded state_dict type.
     """
 
+    # "@with_defer" 的意思是：这个函数无论正常 return 还是中途抛异常，都会在退出前执行 Timer().start("train_wait") ——类似try-finally语句
     @with_defer(lambda: Timer().start("train_wait"))
     def init(self, args: Namespace, role: str, with_ref: bool = False) -> int:  # type: ignore[override]
         super().init(args, role, with_ref)
@@ -59,10 +60,16 @@ class FSDPTrainRayActor(TrainRayActor):
         if self.args.debug_rollout_only:
             return 0
 
+
+
+        # "fsdp CPU offload" 似乎会和 offload_train 互斥
         self.fsdp_cpu_offload = getattr(self.args, "fsdp_cpu_offload", False)
         # Offload train and fsdp cpu offload cannot be used together, fsdp_cpu_offload is more aggressive
         if self.args.offload_train and self.fsdp_cpu_offload:
             self.args.offload_train = False
+
+
+
 
         self._enable_true_on_policy_optimizations(args)
         if dist.get_rank() == 0:
@@ -73,6 +80,8 @@ class FSDPTrainRayActor(TrainRayActor):
 
         self.prof = TrainProfiler(args)
 
+
+        # 在所有 rank 上加载 hf 模型，但按照 rank 一个一个来，防止 HF cache 的问题？
         for i in range(dist.get_world_size()):
             if i == dist.get_rank():
                 self.hf_config = AutoConfig.from_pretrained(self.args.hf_checkpoint, trust_remote_code=True)
@@ -80,10 +89,11 @@ class FSDPTrainRayActor(TrainRayActor):
                 # Vision models have `vision_config` in the config
                 if hasattr(self.hf_config, "vision_config"):
                     self.processor = load_processor(self.args.hf_checkpoint, trust_remote_code=True)
-            dist.barrier(group=get_gloo_group())
+            dist.barrier(group=get_gloo_group()) # 顺序通过 barrier 实现：barrier会保证所有 rank 都在这里集合，然后再往后
 
         init_context = self._get_init_weight_context_manager()
 
+        # 这里：只有 rank0 会真正把权重加载到 CPU 上，其它 rank 只读取了元数据，不分配实际空间
         with init_context():
             model = self.get_model_cls().from_pretrained(
                 self.args.hf_checkpoint,
@@ -91,21 +101,25 @@ class FSDPTrainRayActor(TrainRayActor):
                 attn_implementation=self.args.attn_implementation,
             )
 
-        model.train()
+        model.train() # 把模型设置为训练模式——影响 Dropout, BatchNorm 等的行为
 
-        full_state = model.state_dict()
+        full_state = model.state_dict() # rank0 拿到真正的模型参数字典（为了接下来通过apply_fsdp2来切分），其它rank拿到的字典里都是meta tensor
 
+        # 切碎并包裹模型参数
         model = apply_fsdp2(model, mesh=self.dp_mesh, cpu_offload=self.fsdp_cpu_offload, args=self.args)
 
+        # 将 rank0 的模型参数广播并切分填入所有 rank 中
         model = self._fsdp2_load_full_state_dict(
             model, full_state, self.dp_mesh, cpu_offload=True if self.fsdp_cpu_offload else None
         )
 
         self.model = model
 
+        # 梯度 checkpoint
         if args.gradient_checkpointing:
             self.model.gradient_checkpointing_enable()
 
+        # 优化器
         if args.optimizer == "adam":
             self.optimizer = torch.optim.AdamW(
                 self.model.parameters(),
@@ -117,18 +131,27 @@ class FSDPTrainRayActor(TrainRayActor):
         else:
             raise ValueError(f"Unsupported optimizer: {args.optimizer}. Supported options: 'adam'")
 
+        # LR scheduler——学习率调度器
         # Initialize LR scheduler
         self.lr_scheduler = get_lr_scheduler(args, self.optimizer)
 
         self.global_step = 0
         self.micro_step = 0
 
+        # 如果有 checkpoint 则加载（从之前的断点继续训练）
         checkpoint_payload = checkpoint.load(self)
 
-        # Create separate ref model if needed (kept in CPU until needed)
+
+
+        # Create separate ref model if needed (kept in CPU until needed 节省显存)
+        # _create_ref_model 函数中，创建的ref 模型同样也会被 fsdp2 切分
         self.ref_model = None
         if with_ref:
             self.ref_model = self._create_ref_model(args.ref_load)
+
+
+        # weight_updater: 权重更新器，在训练更新参数中，需要把新权重同步给 Rollout Workers
+        # 有两种同步方式：通过共享内存 Tensor 直接读/通过网络广播
 
         self.weight_updater = (
             UpdateWeightFromTensor(self.args, self.model)
@@ -141,6 +164,7 @@ class FSDPTrainRayActor(TrainRayActor):
         # Initialize data packing parameters
         self.max_tokens_per_gpu = args.max_tokens_per_gpu  # From main arguments
 
+        # 初始化的时候，应该先Rollout，所以这里直接睡
         if self.args.offload_train:
             self.sleep()
 
@@ -216,6 +240,10 @@ class FSDPTrainRayActor(TrainRayActor):
 
         if use_meta_tensor:
             # Rank 0: CPU, others: meta device (memory efficient for large models)
+            # 解释：
+            # 假如想分片加载一个较大的模型，传统做法 DDP ：多个进程同时读一个大文件，磁盘 IO /缓存压力大，慢
+            # 改进：只让 rank0 去读整个模型，其它 rank 把模型读到 meta_device 里（具体行为：只把大小、结构、形状、名字等元数据读出来，不给实际数据分配空间）
+            # 随后，rank0 将 cpu 处的模型权重广播给所有 rank
             return init_empty_weights if dist.get_rank() != 0 else cpu_init_weights
         else:
             logger.info(f"[Rank {dist.get_rank()}] tie_word_embeddings=True, loading full model to CPU on all ranks")
@@ -933,9 +961,24 @@ def apply_fsdp2(model, mesh=None, cpu_offload=False, args=None):
     Ref: https://github.com/volcengine/verl/blob/main/verl/utils/fsdp_utils.py
     """
     from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, fully_shard
+    # fully_shard: torch FSDP 的核心函数，用于切分模型参数
+    # CPUOffloadPolicy: 允许 FSDP 在参数不参与计算时将其卸载到 CPU 内存，从而节省显存（代价是 PCIe 带宽）
+
 
     offload_policy = CPUOffloadPolicy() if cpu_offload else None
 
+
+    # no_split_modules: 标记了模型中“不应该被拆散的单元”，例如 Transformer Block（即一层 Decoder Layer）
+    # 但接下来，fully_shard 依旧会以这些层为粒度来切分（通过这些 no_split_modules 来判断切的粒度）
+    """
+    如果不把 Layer 当作整体(Unit)：
+        情况 A(粒度太细)：对 Attention 里的 Q 矩阵做一次聚合，算完释放；再对 K 矩阵做一次聚合，算完释放……
+        后果：通信次数爆炸，网络延迟(Latency)会拖死训练速度。
+        ----------------------------------------------------------
+        情况 B(粒度太粗)：把整个模型当做一个整体聚合。
+        后果：显存瞬间爆炸，因为你需要把整个模型完整地拼出来才能开始算第一层，这违背了 FSDP 节省显存的初衷。
+        ----------------------------------------------------------
+    """
     layer_cls_to_wrap = model._no_split_modules
     assert len(layer_cls_to_wrap) > 0 and layer_cls_to_wrap[0] is not None
 
@@ -946,6 +989,10 @@ def apply_fsdp2(model, mesh=None, cpu_offload=False, args=None):
         or (isinstance(module, torch.nn.Embedding) and not model.config.tie_word_embeddings)
     ]
 
+
+
+
+    # 配置混合精度：前向/后向计算都用 bf16，但梯度 all-reduce 时用 fp32，防止发生溢出/精度损失
     # Determine precision policy based on args
     param_dtype = torch.bfloat16  # Default to bf16 as before
     reduce_dtype = torch.float32
@@ -964,10 +1011,14 @@ def apply_fsdp2(model, mesh=None, cpu_offload=False, args=None):
         "mesh": mesh,
     }
 
+
+
+    # 先显式地对每个 block 调用 fully_shard——将 block 的参数在 Device mesh 上切分，并注册 FSDP 的钩子来管理参数的 Gather 和 Scatter
     # Apply FSDP to each module (offload_policy=None is equivalent to not passing it)
     for module in modules:
         fully_shard(module, **fsdp_kwargs)
 
+    # 最后包裹整个模型，负责处理那些没有被子模块包裹剩下的参数（例如最后一层的 LayerNorm/LM Head等）
     # Apply FSDP to the top-level model
     fully_shard(model, **fsdp_kwargs)
 
